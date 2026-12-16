@@ -726,7 +726,9 @@
                 <div class="me-2">
                   <div>{group.name}</div>
                   <small class="text-muted text-truncate d-block">
-                    {group.members.map(m => m.name).join(', ')}
+                    {group.members
+                      .map((m, i) => group.relationshipType.ordered ? `${i + 1}. ${m.name}` : m.name)
+                      .join(', ')}
                   </small>
                 </div>
                 <div class="d-flex">
@@ -752,8 +754,11 @@
       {#if contextEntity instanceof GroupNode}
         <h6 class="text-muted mt-3">成员</h6>
         <ListGroup flush>
-          {#each contextMembers as member (member.id)}
+          {#each contextMembers as member, index (member.id)}
             <ListGroupItem>
+              {#if (contextEntity as GroupNode).relationshipType.ordered}
+                <span class="text-muted me-1">{index + 1}.</span>
+              {/if}
               <button class="entity-link" onclick={() => drillTo(member)}>{member.name}</button>
             </ListGroupItem>
           {/each}

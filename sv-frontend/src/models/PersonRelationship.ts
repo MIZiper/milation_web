@@ -244,20 +244,22 @@ export class RelationshipType {
   source: string;
   target: string | null;
   name: string;
+  ordered: boolean;
 
-  constructor(id: string, source: string, target: string | null = null) {
+  constructor(id: string, source: string, target: string | null = null, ordered: boolean = false) {
     this.id = id;
     this.source = source;
     this.target = target;
+    this.ordered = ordered;
     this.name = target ? `${source} - ${target}` : source;
   }
 
-  static create(source: string, target: string | null = null): RelationshipType {
-    return new RelationshipType(crypto.randomUUID(), source, target);
+  static create(source: string, target: string | null = null, ordered: boolean = false): RelationshipType {
+    return new RelationshipType(crypto.randomUUID(), source, target, ordered);
   }
 
   static load(data: any): RelationshipType {
-    return new RelationshipType(data.id, data.source, data.target);
+    return new RelationshipType(data.id, data.source, data.target, data.ordered === true);
   }
 
   save(): any {
@@ -265,6 +267,7 @@ export class RelationshipType {
       id: this.id,
       source: this.source,
       target: this.target,
+      ordered: this.ordered,
     };
   }
 

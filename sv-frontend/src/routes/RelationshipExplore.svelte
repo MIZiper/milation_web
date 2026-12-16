@@ -4,6 +4,7 @@
   import { Person, RelationshipType, Relationship, GroupNode } from '../models/PersonRelationship';
   import { Container, Button, Modal, ModalHeader, ModalBody, Input } from '@sveltestrap/sveltestrap';
   import { navigate, route } from '../router';
+  import { startPointerReorder } from '../utils/pointerReorder';
 
   type Entity = Person | GroupNode;
 
@@ -20,9 +21,19 @@
   let lastFocusParam: string | null = null;
 
   let graphEl: HTMLDivElement;
+  let memberStripEl: HTMLDivElement | undefined = $state();
   let svgG: d3.Selection<SVGGElement, unknown, null, undefined> | null = null;
   let simulation: d3.Simulation<any, any> | null = null;
+  let previousNodeIds = new Set<string>();
   let dragMoved = false;
+  let draggingMemberId: string | null = $state(null);
+  let reorderError = $state('');
+
+  function asOrderedGroup(entity: Entity | null): GroupNode | null {
+    return entity instanceof GroupNode && entity.relationshipType.ordered ? entity : null;
+  }
+
+  let focusedOrderedGroup = $derived(asOrderedGroup(focus));
 
   // Node positions live in a stable "world" coordinate space and are reused
   // across focus changes, so existing objects don't jump around.
@@ -86,6 +97,7 @@
     if (focus) history = [...history, focus];
     focus = entity;
     pickerOpen = false;
+    reorderError = '';
     drawEgo();
   }
 
@@ -94,6 +106,7 @@
     const stack = [...history];
     focus = stack.pop()!;
     history = stack;
+    reorderError = '';
     drawEgo();
   }
 
@@ -191,66 +204,212 @@
     return { nodes, links };
   }
 
-  function nodeRadius(node: Entity): number {
-    return node instanceof Person ? 28 : 46;
-  }
+  type GroupRole = 'above' | 'below' | 'free';
 
-  function distanceToSegment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const lengthSq = dx * dx + dy * dy;
-    const t = lengthSq === 0 ? 0 : Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lengthSq));
-    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
-  }
-
-  function anchorFor(node: any, links: any[], fallback: { x: number; y: number }): { x: number; y: number } {
-    let sx = 0;
-    let sy = 0;
-    let count = 0;
+  // Group members go above the group when it is the source of a directed
+  // relationship, below when it is the target, and are left to the forces when
+  // the group has both incoming and outgoing relationships.
+  function computeGroupRoles(nodes: Entity[], links: any[]): Map<string, GroupRole> {
+    const incoming = new Set<string>();
+    const outgoing = new Set<string>();
     for (const link of links) {
-      const other = link.source === node ? link.target : link.target === node ? link.source : null;
-      if (other && typeof other.x === 'number' && typeof other.y === 'number') {
-        sx += other.x;
-        sy += other.y;
-        count++;
-      }
+      if (link.kind !== 'relationship') continue;
+      const source = (link.source as Entity).id;
+      const target = (link.target as Entity).id;
+      outgoing.add(source);
+      incoming.add(target);
     }
-    return count > 0 ? { x: sx / count, y: sy / count } : fallback;
+    const roles = new Map<string, GroupRole>();
+    for (const node of nodes) {
+      if (!(node instanceof GroupNode)) continue;
+      const hasIncoming = incoming.has(node.id);
+      const hasOutgoing = outgoing.has(node.id);
+      roles.set(node.id, hasIncoming && hasOutgoing ? 'free' : hasOutgoing ? 'above' : 'below');
+    }
+    return roles;
   }
 
-  function findFreePosition(node: Entity, placed: any[], links: any[], anchor: { x: number; y: number }): { x: number; y: number } {
-    const radii = [110, 150, 190, 235, 285, 340];
-    let best = anchor;
-    let bestScore = -Infinity;
-    for (const radius of radii) {
-      for (let angle = 0; angle < 360; angle += 12) {
-        const rad = (angle * Math.PI) / 180;
-        const x = anchor.x + Math.cos(rad) * radius;
-        const y = anchor.y + Math.sin(rad) * radius;
+  function computeLayout(
+    nodes: Entity[],
+    links: any[],
+    center: Entity,
+    focusPos: { x: number; y: number },
+  ): Map<string, { x: number; y: number }> {
+    const nodeById = new Map(nodes.map(node => [node.id, node]));
+    const levels = new Map<string, number>();
+    for (const node of nodes) levels.set(node.id, 0);
 
-        let nearestNode = Infinity;
-        for (const other of placed) {
-          const d = Math.hypot(x - other.x, y - other.y) - nodeRadius(other);
-          if (d < nearestNode) nearestNode = d;
+    const relationEdges: { source: string; target: string }[] = [];
+    const memberEdges: { group: string; member: string }[] = [];
+    const adjacency = new Map<string, string[]>();
+    const addAdjacency = (a: string, b: string) => {
+      const list = adjacency.get(a);
+      if (list) list.push(b);
+      else adjacency.set(a, [b]);
+    };
+    for (const link of links) {
+      const source = (link.source as Entity).id;
+      const target = (link.target as Entity).id;
+      if (!nodeById.has(source) || !nodeById.has(target)) continue;
+      addAdjacency(source, target);
+      addAdjacency(target, source);
+      if (link.kind === 'member') memberEdges.push({ group: source, member: target });
+      else relationEdges.push({ source, target });
+    }
+
+    const groupRoles = computeGroupRoles(nodes, links);
+    const orderedGroups = nodes.filter(
+      (node): node is GroupNode => node instanceof GroupNode && node.relationshipType.ordered,
+    );
+
+    // Directed relationships point downwards: source above target.
+    // Ordered group members share a row.
+    const maxLevel = 8;
+    const passes = Math.max(4, nodes.length * 2);
+    for (let pass = 0; pass < passes; pass++) {
+      let changed = false;
+      const raise = (id: string, desired: number) => {
+        const current = levels.get(id);
+        if (current === undefined) return;
+        const next = Math.min(maxLevel, desired);
+        if (next > current) {
+          levels.set(id, next);
+          changed = true;
         }
-
-        let nearestEdge = Infinity;
-        for (const link of links) {
-          const s = link.source;
-          const t = link.target;
-          if (typeof s.x !== 'number' || typeof t.x !== 'number') continue;
-          const d = distanceToSegment(x, y, s.x, s.y, t.x, t.y) - nodeRadius(node) * 0.6;
-          if (d < nearestEdge) nearestEdge = d;
-        }
-
-        const score = Math.min(nearestNode, nearestEdge * 1.2) - radius * 0.05;
-        if (score > bestScore) {
-          bestScore = score;
-          best = { x, y };
+      };
+      for (const edge of relationEdges) {
+        raise(edge.target, (levels.get(edge.source) ?? 0) + 1);
+      }
+      for (const edge of memberEdges) {
+        const role = groupRoles.get(edge.group) ?? 'below';
+        if (role === 'above') {
+          raise(edge.group, (levels.get(edge.member) ?? 0) + 1);
+        } else if (role === 'below') {
+          raise(edge.member, (levels.get(edge.group) ?? 0) + 1);
         }
       }
+      for (const group of orderedGroups) {
+        const role = groupRoles.get(group.id) ?? 'below';
+        const memberIds = group.members.map(member => member.id).filter(id => nodeById.has(id));
+        if (memberIds.length < 2) continue;
+        let row: number;
+        if (role === 'above') {
+          row = Math.min(maxLevel, Math.max(...memberIds.map(id => levels.get(id) ?? 0)));
+          for (const id of memberIds) {
+            if ((levels.get(id) ?? 0) !== row) {
+              levels.set(id, row);
+              changed = true;
+            }
+          }
+          const desiredGroup = Math.min(maxLevel, row + 1);
+          if ((levels.get(group.id) ?? 0) < desiredGroup) {
+            levels.set(group.id, desiredGroup);
+            changed = true;
+          }
+        } else if (role === 'free') {
+          row = Math.min(maxLevel, Math.max(...memberIds.map(id => levels.get(id) ?? 0)));
+          for (const id of memberIds) {
+            if ((levels.get(id) ?? 0) !== row) {
+              levels.set(id, row);
+              changed = true;
+            }
+          }
+        } else {
+          row = Math.min(
+            maxLevel,
+            Math.max(
+              (levels.get(group.id) ?? 0) + 1,
+              ...memberIds.map(id => levels.get(id) ?? 0),
+            ),
+          );
+          for (const id of memberIds) {
+            if ((levels.get(id) ?? 0) !== row) {
+              levels.set(id, row);
+              changed = true;
+            }
+          }
+        }
+      }
+      if (!changed) break;
     }
-    return best;
+
+    const centerLevel = levels.get(center.id) ?? 0;
+    const layers = new Map<number, Entity[]>();
+    for (const node of nodes) {
+      const level = (levels.get(node.id) ?? 0) - centerLevel;
+      const list = layers.get(level);
+      if (list) list.push(node);
+      else layers.set(level, [node]);
+    }
+    for (const list of layers.values()) {
+      list.sort((a, b) => collator.compare(a.name, b.name) || a.id.localeCompare(b.id));
+    }
+
+    const enforceOrdered = (list: Entity[]): Entity[] => {
+      let result = [...list];
+      for (const group of orderedGroups) {
+        const order = group.members.map(member => member.id);
+        const present = result.filter(entity => order.includes(entity.id));
+        if (present.length < 2) continue;
+        const insertAt = Math.min(...present.map(entity => result.indexOf(entity)));
+        const ordered = [...present].sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+        const remaining = result.filter(entity => !present.includes(entity));
+        remaining.splice(Math.max(0, Math.min(insertAt, remaining.length)), 0, ...ordered);
+        result = remaining;
+      }
+      return result;
+    };
+
+    // A few barycenter passes keep the layered layout orderly and reduce crossings.
+    for (let iteration = 0; iteration < 4; iteration++) {
+      const ranks = new Map<string, number>();
+      for (const list of layers.values()) {
+        const middle = (list.length - 1) / 2;
+        list.forEach((node, index) => ranks.set(node.id, index - middle));
+      }
+      const barycenter = (node: Entity): number => {
+        const neighbours = adjacency.get(node.id) ?? [];
+        let sum = 0;
+        let count = 0;
+        for (const id of neighbours) {
+          const rank = ranks.get(id);
+          if (rank === undefined) continue;
+          sum += rank;
+          count++;
+        }
+        return count > 0 ? sum / count : 0;
+      };
+      for (const [level, list] of layers) {
+        const sorted = [...list].sort((a, b) => {
+          const diff = barycenter(a) - barycenter(b);
+          if (diff !== 0) return diff;
+          return collator.compare(a.name, b.name) || a.id.localeCompare(b.id);
+        });
+        layers.set(level, enforceOrdered(sorted));
+      }
+    }
+
+    const xSpacing = 140;
+    const ySpacing = 130;
+    const positions = new Map<string, { x: number; y: number }>();
+    for (const [level, list] of layers) {
+      const count = list.length;
+      list.forEach((node, index) => {
+        positions.set(node.id, {
+          x: (index - (count - 1) / 2) * xSpacing,
+          y: level * ySpacing,
+        });
+      });
+    }
+
+    const centerPosition = positions.get(center.id) ?? { x: 0, y: 0 };
+    for (const [id, position] of positions) {
+      positions.set(id, {
+        x: position.x - centerPosition.x + focusPos.x,
+        y: position.y - centerPosition.y + focusPos.y,
+      });
+    }
+    return positions;
   }
 
   function drawEgo() {
@@ -265,42 +424,78 @@
 
     const { nodes, links } = buildEgo(center);
 
-    // Reuse cached world coordinates so existing objects stay put.
+    // Guide positions express vertical direction and ordered-group rows;
+    // forces still decide the final positions based on attraction.
     const focusPos = positionCache.get(center.id) ?? { x: 0, y: 0 };
+    const guidePositions = computeLayout(nodes, links, center, focusPos);
+
+    const previousIds = new Set(previousNodeIds);
+    const starts = new Map<string, { x: number; y: number }>();
     for (const node of nodes as any[]) {
       node.vx = 0;
       node.vy = 0;
       node.fx = null;
       node.fy = null;
-    }
-    (center as any).x = focusPos.x;
-    (center as any).y = focusPos.y;
-    (center as any).fx = focusPos.x;
-    (center as any).fy = focusPos.y;
-
-    const placed: any[] = [center as any];
-    const unplaced: any[] = [];
-    for (const node of nodes as any[]) {
-      if (node.id === center.id) continue;
-      const cached = positionCache.get(node.id);
-      if (cached) {
-        node.x = cached.x;
-        node.y = cached.y;
-        placed.push(node);
-      } else {
-        unplaced.push(node);
+      if (node.id === center.id) {
+        starts.set(node.id, { x: focusPos.x, y: focusPos.y });
+      } else if (previousIds.has(node.id) && positionCache.has(node.id)) {
+        starts.set(node.id, positionCache.get(node.id)!);
       }
     }
 
-    // New nodes are dropped into the emptiest spot next to their neighbour so
-    // their lines don't land on top of existing ones.
-    for (const node of unplaced) {
-      const anchor = anchorFor(node, links, focusPos);
-      const pos = findFreePosition(node, placed, links, anchor);
-      node.x = pos.x;
-      node.y = pos.y;
-      placed.push(node);
+    const adjacency = new Map<string, string[]>();
+    const addAdjacency = (a: string, b: string) => {
+      const list = adjacency.get(a);
+      if (list) list.push(b);
+      else adjacency.set(a, [b]);
+    };
+    for (const link of links) {
+      const source = (link.source as Entity).id;
+      const target = (link.target as Entity).id;
+      addAdjacency(source, target);
+      addAdjacency(target, source);
     }
+
+    // New nodes are seeded from the current positions of the entities they
+    // connect to, then the simulation recalculates a natural position for them.
+    let newCount = 0;
+    const newOrder = new Map<string, number>();
+    for (const node of nodes as any[]) {
+      if (starts.has(node.id)) continue;
+      const neighbours = adjacency.get(node.id) ?? [];
+      let sx = 0;
+      let sy = 0;
+      let count = 0;
+      for (const id of neighbours) {
+        const start = starts.get(id);
+        if (!start) continue;
+        sx += start.x;
+        sy += start.y;
+        count++;
+      }
+      const guide = guidePositions.get(node.id) ?? focusPos;
+      const angle = newCount * 2.39996;
+      const spread = 24 + (newCount % 4) * 12;
+      const seed = count > 0
+        ? { x: sx / count + Math.cos(angle) * 18, y: sy / count + Math.sin(angle) * 18 }
+        : { x: guide.x + Math.cos(angle) * spread, y: guide.y + Math.sin(angle) * spread };
+      starts.set(node.id, seed);
+      newOrder.set(node.id, newCount++);
+    }
+
+    const startNow = performance.now();
+    for (const node of nodes as any[]) {
+      const start = starts.get(node.id) ?? guidePositions.get(node.id) ?? focusPos;
+      const isNew = !previousIds.has(node.id);
+      const order = newOrder.get(node.id);
+      const delay = isNew
+        ? (node.id === center.id ? 0 : 60 + Math.min((order ?? 0) * 70, 520))
+        : 0;
+      node.x = start.x;
+      node.y = start.y;
+      node.__revealAt = isNew ? startNow + delay : undefined;
+    }
+    previousNodeIds = new Set(nodes.map(node => node.id));
 
     const svg = d3.select(graphEl)
       .append('svg')
@@ -427,38 +622,89 @@
       framed = true;
     }
 
-    simulation = d3.forceSimulation(nodes as any)
-      .force('link', d3.forceLink(links as any).id((d: any) => d.id)
-        .distance((d: any) => d.kind === 'member' ? 100 : 180))
-      .force('charge', d3.forceManyBody().strength(-400))
-      .force('collide', d3.forceCollide().radius((d: any) => (d instanceof Person ? 26 : 36)))
-      .force('x', d3.forceX(focusPos.x).strength(0.05))
-      .force('y', d3.forceY(focusPos.y).strength(0.05))
-      .force('radial', d3.forceRadial(170, focusPos.x, focusPos.y).strength(0.05))
-      .alpha(0.25)
-      .alphaDecay(0.04)
-      .velocityDecay(0.4);
+    const orderedMemberIds = new Set<string>();
+    const sourceAboveMemberIds = new Set<string>();
+    const groupRoles = computeGroupRoles(nodes, links);
+    for (const node of nodes) {
+      if (!(node instanceof GroupNode)) continue;
+      if (node.relationshipType.ordered) {
+        for (const member of node.members) orderedMemberIds.add(member.id);
+      }
+      // Members above an arrow-source group should stay near the group
+      // instead of being pushed too far away by a strong vertical force.
+      if (groupRoles.get(node.id) === 'above') {
+        for (const member of node.members) sourceAboveMemberIds.add(member.id);
+      }
+    }
+    const focusOrderedMemberIds = new Set<string>();
+    if (center instanceof GroupNode && center.relationshipType.ordered) {
+      for (const member of center.members) focusOrderedMemberIds.add(member.id);
+    }
 
-    simulation.on('tick', ticked);
-    (simulation.force('link') as any).links(links);
+    // Pin the focus node so the camera stays centered on it; all other nodes
+    // are free to settle under attraction and repulsion.
+    (center as any).fx = focusPos.x;
+    (center as any).fy = focusPos.y;
 
     ticked();
+
+    simulation = d3.forceSimulation(nodes as any)
+      .force('link', d3.forceLink(links as any).id((d: any) => d.id)
+        .distance((d: any) => d.kind === 'member' ? 90 : 150)
+        .strength((d: any) => d.kind === 'member' ? 0.7 : 0.6))
+      .force('charge', d3.forceManyBody().strength(-360).distanceMax(900))
+      .force('collide', d3.forceCollide()
+        .radius((d: any) => d instanceof Person ? 32 : 46)
+        .strength(0.9))
+      .force('x', d3.forceX((d: any) =>
+        focusOrderedMemberIds.has(d.id) || orderedMemberIds.has(d.id)
+          ? (guidePositions.get(d.id)?.x ?? focusPos.x)
+          : focusPos.x)
+        .strength((d: any) =>
+          focusOrderedMemberIds.has(d.id) ? 0.5 : orderedMemberIds.has(d.id) ? 0.25 : 0.04))
+      .force('y', d3.forceY((d: any) => guidePositions.get(d.id)?.y ?? focusPos.y)
+        .strength((d: any) =>
+          sourceAboveMemberIds.has(d.id)
+            ? 0.01
+            : focusOrderedMemberIds.has(d.id)
+              ? 0.55
+              : orderedMemberIds.has(d.id)
+                ? 0.3
+                : 0.2))
+      .alpha(0.9)
+      .alphaDecay(0.035)
+      .velocityDecay(0.35);
+
+    simulation.on('tick', ticked);
+    simulation.on('end', ticked);
   }
 
   function ticked() {
     if (!svgG) return;
+    const now = performance.now();
+    const opacityOf = (node: any): number => {
+      if (typeof node.__revealAt !== 'number') return 1;
+      const elapsed = now - node.__revealAt;
+      if (elapsed <= 0) return 0;
+      return Math.min(1, elapsed / 180);
+    };
+
     svgG.selectAll<SVGLineElement, any>('.links line')
       .attr('x1', (d: any) => d.source.x)
       .attr('y1', (d: any) => d.source.y)
       .attr('x2', (d: any) => d.target.x)
-      .attr('y2', (d: any) => d.target.y);
+      .attr('y2', (d: any) => d.target.y)
+      .attr('opacity', (d: any) => Math.min(opacityOf(d.source), opacityOf(d.target)));
 
     svgG.selectAll<SVGTextElement, any>('.link-labels text')
       .attr('x', (d: any) => (d.source.x + d.target.x) / 2)
-      .attr('y', (d: any) => (d.source.y + d.target.y) / 2);
+      .attr('y', (d: any) => (d.source.y + d.target.y) / 2)
+      .attr('opacity', (d: any) => Math.min(opacityOf(d.source), opacityOf(d.target)));
 
     svgG.selectAll<SVGGElement, any>('.nodes g')
       .attr('transform', (d: any) => `translate(${d.x},${d.y})`)
+      .attr('opacity', (d: any) => opacityOf(d))
+      .attr('pointer-events', (d: any) => opacityOf(d) > 0.05 ? 'all' : 'none')
       .each((d: any) => {
         positionCache.set(d.id, { x: d.x, y: d.y });
       });
@@ -466,7 +712,8 @@
 
   function dragstarted(event: d3.D3DragEvent<SVGGElement, any, any>, d: any) {
     dragMoved = false;
-    if (!event.active) simulation?.alphaTarget(0.3).restart();
+    d.__revealAt = undefined;
+    if (!event.active) simulation?.alphaTarget(0.25).restart();
     d.fx = d.x;
     d.fy = d.y;
   }
@@ -481,6 +728,59 @@
     if (!event.active) simulation?.alphaTarget(0);
     d.fx = null;
     d.fy = null;
+  }
+
+  function reorderFocusMembers(draggedId: string, index: number): boolean {
+    if (!(focus instanceof GroupNode) || !focus.relationshipType.ordered) return false;
+    const current = focus.members;
+    const dragged = current.find(member => member.id === draggedId);
+    if (!dragged) return false;
+    const others = current.filter(member => member.id !== draggedId);
+    const clamped = Math.max(0, Math.min(index, others.length));
+    const nextMembers = [...others];
+    nextMembers.splice(clamped, 0, dragged);
+    if (nextMembers.every((member, i) => member.id === current[i].id)) return false;
+
+    const updated = new GroupNode(focus.id, nextMembers, focus.relationshipType);
+    groups = groups.map(group => group.id === updated.id ? updated : group);
+    history = history.map(entity => entity instanceof GroupNode && entity.id === updated.id ? updated : entity);
+    focus = updated;
+    return true;
+  }
+
+  function startMemberReorder(e: PointerEvent, id: string) {
+    if (!focusedOrderedGroup || !memberStripEl) return;
+    let changed = false;
+    startPointerReorder({
+      event: e,
+      container: memberStripEl,
+      itemSelector: '[data-order-id]',
+      axis: 'horizontal',
+      draggedId: id,
+      onStart: () => {
+        draggingMemberId = id;
+        reorderError = '';
+      },
+      onMove: (index) => {
+        if (reorderFocusMembers(id, index)) changed = true;
+      },
+      onEnd: () => {
+        draggingMemberId = null;
+        if (changed) void saveFocusedOrder();
+      },
+    });
+  }
+
+  async function saveFocusedOrder() {
+    if (!(focus instanceof GroupNode)) return;
+    const group = focus;
+    drawEgo();
+    try {
+      await group.saveToIndexedDB();
+      reorderError = '';
+    } catch (err) {
+      reorderError = err instanceof Error ? err.message : '保存顺序失败';
+    }
   }
 
   function pickerItemLabel(entity: Entity): string {
@@ -523,6 +823,46 @@
       </div>
     {/if}
   </div>
+
+  {#if focusedOrderedGroup}
+    <div class="ordered-strip-wrap">
+      <div class="d-flex justify-content-between align-items-center mb-1">
+        <small class="text-muted">成员顺序（拖动调整）</small>
+        {#if reorderError}
+          <small class="text-danger">{reorderError}</small>
+        {/if}
+      </div>
+      <div class="ordered-strip" bind:this={memberStripEl}>
+        {#each focusedOrderedGroup.members as member, index (member.id)}
+          <div
+            class="ordered-member"
+            class:dragging={draggingMemberId === member.id}
+            data-order-id={member.id}
+          >
+            <button
+              type="button"
+              class="drag-handle"
+              title="拖动调整顺序"
+              aria-label="拖动调整顺序"
+              onpointerdown={(e) => startMemberReorder(e, member.id)}
+            >
+              <i class="bi bi-grip-vertical"></i>
+            </button>
+            <span class="member-index">{index + 1}</span>
+            <img
+              src={member.thumbnailPhoto || './whobody.png'}
+              alt={member.name}
+              width="24"
+              height="24"
+              class="rounded-circle"
+              style="object-fit: cover;"
+            />
+            <span class="member-name">{member.name}</span>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
 
   <div class="legend">
     <span><span class="legend-line solid"></span> 直接关系</span>
@@ -604,6 +944,66 @@
     align-items: center;
     justify-content: center;
     color: #6c757d;
+  }
+
+  .ordered-strip-wrap {
+    margin-top: 8px;
+  }
+
+  .ordered-strip {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    padding: 6px;
+    border: 1px solid #dee2e6;
+    border-radius: 6px;
+    background: #f8f9fa;
+  }
+
+  .ordered-member {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex: 0 0 auto;
+    padding: 4px 8px 4px 4px;
+    border: 1px solid #dee2e6;
+    border-radius: 6px;
+    background: #fff;
+    user-select: none;
+  }
+
+  .ordered-member.dragging {
+    opacity: 0.5;
+    border-color: #0d6efd;
+  }
+
+  .drag-handle {
+    cursor: grab;
+    touch-action: none;
+    padding: 4px 2px;
+    color: #6c757d;
+    user-select: none;
+    border: none;
+    background: none;
+    line-height: 1;
+  }
+
+  .member-index {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: #0d6efd;
+    color: #fff;
+    font-size: 11px;
+    flex: 0 0 auto;
+  }
+
+  .member-name {
+    font-size: 13px;
+    white-space: nowrap;
   }
 
   .legend {
