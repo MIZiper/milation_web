@@ -10,6 +10,12 @@
   let mergeError = $state('');
   let mergeSummary = $state<ShareSummary | null>(null);
   let summaryOpen = $state(false);
+  let deleteConfirmOpen = $state(false);
+
+  async function confirmDeleteDatabase() {
+    deleteConfirmOpen = false;
+    await deleteDatabase();
+  }
 
   async function handleMerge(e: Event) {
     const input = e.target as HTMLInputElement;
@@ -287,14 +293,27 @@
   <Card>
     <CardBody>
       <CardTitle>删除数据库</CardTitle>
-      <CardText>点击下面的按钮删除数据库。（注意没有弹框确认步骤）</CardText>
+      <CardText>点击下面的按钮删除数据库，操作前会弹出确认提示。</CardText>
     </CardBody>
     <CardFooter>
-      <Button color="danger" onclick={deleteDatabase}>
+      <Button color="danger" onclick={() => deleteConfirmOpen = true}>
         <i class="bi bi-trash"></i> 删除数据库
       </Button>
     </CardFooter>
   </Card>
+
+  <Modal isOpen={deleteConfirmOpen} toggle={() => deleteConfirmOpen = false}>
+    <ModalHeader toggle={() => deleteConfirmOpen = false}>确认删除数据库</ModalHeader>
+    <ModalBody>
+      此操作将清空全部人员、关系、群组和照片数据，且无法恢复。确定要删除数据库吗？
+    </ModalBody>
+    <ModalFooter>
+      <Button color="secondary" onclick={() => deleteConfirmOpen = false}>取消</Button>
+      <Button color="danger" onclick={confirmDeleteDatabase}>
+        <i class="bi bi-trash"></i> 确认删除
+      </Button>
+    </ModalFooter>
+  </Modal>
 
   <ShareSelectGraph bind:open={shareOpen} />
 

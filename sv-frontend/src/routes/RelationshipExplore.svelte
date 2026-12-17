@@ -797,10 +797,32 @@
     {/if}
     <div class="focus-title">
       {#if focus}
-        <span class="fw-bold">{focus.name}</span>
-        {#if focus instanceof GroupNode}
-          <span class="badge text-bg-secondary ms-1">群组</span>
-        {/if}
+        <div class="focus-title-inner">
+          <span class="fw-bold focus-name">{focus.name}</span>
+          {#if focus instanceof GroupNode}
+            <span class="badge text-bg-secondary">群组</span>
+          {/if}
+          {#if focus instanceof Person}
+            <button
+              type="button"
+              class="focus-edit-btn"
+              title="返回人员列表编辑该人员"
+              aria-label={`编辑 ${focus.name}`}
+              onclick={() => navigate('/person-list', { search: { edit: (focus as Person).id } })}
+            >
+              <i class="bi bi-pencil"></i>
+            </button>
+            <button
+              type="button"
+              class="focus-edit-btn"
+              title="返回人员列表编辑该人员的关系"
+              aria-label={`编辑 ${focus.name} 的关系`}
+              onclick={() => navigate('/person-list', { search: { relations: (focus as Person).id } })}
+            >
+              <i class="bi bi-diagram-3"></i>
+            </button>
+          {/if}
+        </div>
       {:else}
         <span class="text-muted">关系探索</span>
       {/if}
@@ -917,9 +939,33 @@
   .focus-title {
     flex: 1;
     min-width: 0;
+  }
+
+  .focus-title-inner {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .focus-name {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .focus-edit-btn {
+    flex: none;
+    background: none;
+    border: none;
+    padding: 2px 4px;
+    color: #6c757d;
+    cursor: pointer;
+    line-height: 1;
+  }
+
+  .focus-edit-btn:hover {
+    color: #0d6efd;
   }
 
   .graph-wrapper {

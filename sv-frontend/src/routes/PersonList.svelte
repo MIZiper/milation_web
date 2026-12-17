@@ -2,7 +2,7 @@
   import { Person, RelationshipType, Relationship, GroupNode } from '../models/PersonRelationship';
   import { Container, Button, Input, FormGroup, Label, Modal, ModalHeader, ModalBody, ModalFooter, Pagination, PaginationItem, Offcanvas, OffcanvasBody, ListGroup, ListGroupItem } from '@sveltestrap/sveltestrap';
   import { onMount } from 'svelte';
-  import { navigate } from '../router';
+  import { navigate, route } from '../router';
   import RelationshipEditor from '../components/RelationshipEditor.svelte';
   import GroupEditor from '../components/GroupEditor.svelte';
   import RelationshipEditModal from '../components/RelationshipEditModal.svelte';
@@ -87,6 +87,16 @@
 
   onMount(async () => {
     people = await Person.loadFromIndexedDB();
+    const editId = typeof route.search.edit === 'string' ? route.search.edit : '';
+    if (editId) {
+      const target = people.find(p => p.id === editId);
+      if (target) editPerson(target);
+    }
+    const relationsId = typeof route.search.relations === 'string' ? route.search.relations : '';
+    if (relationsId) {
+      const target = people.find(p => p.id === relationsId);
+      if (target) await openEntityPanel(target);
+    }
   });
 
   function matches(p: Person, query: string): boolean {
@@ -618,6 +628,9 @@
             <Button color="light" size="sm" title="关系" aria-label={`${p.name} 的关系`} onclick={() => openEntityPanel(p)}>
               <i class="bi bi-diagram-3"></i>
             </Button>
+            <Button color="light" size="sm" title="关系探索" aria-label={`以 ${p.name} 为中心探索关系`} onclick={() => openExplore(p)}>
+              <i class="bi bi-diagram-2"></i>
+            </Button>
             <Button color="light" size="sm" title="编辑" onclick={() => editPerson(p)}>
               <i class="bi bi-pencil"></i>
             </Button>
@@ -778,6 +791,9 @@
         {#if contextEntity instanceof Person}
           <Button color="secondary" onclick={createGroup}>
             <i class="bi bi-people"></i> 以此人创建群组
+          </Button>
+          <Button color="secondary" onclick={() => openExplore(contextEntity as Person)}>
+            <i class="bi bi-diagram-2"></i> 关系探索
           </Button>
         {/if}
       </div>
